@@ -2836,14 +2836,14 @@ def test_decimal_pre_aggregates_on_python_engine(mode, agg_cls):
         ("k",), (agg,), policy=PartialAggPolicy(mode=PartialAggMode(mode))
     )(tables[0])
     assert shard.num_rows == 3
-    if agg_cls is Std:
-        # Python's Std can't combine float and Decimal accumulators (as on
-        # master).
-        with pytest.raises(TypeError):
-            _aggregate_shards((agg,), tables, (mode, mode))
-        return
     expected = _rows_by_key(_aggregate_shards((agg,), tables, modes=None))
-    assert _rows_by_key(_aggregate_shards((agg,), tables, (mode, mode))) == expected
+    actual = _rows_by_key(_aggregate_shards((agg,), tables, (mode, mode)))
+    if agg_cls is Std:
+        assert actual.keys() == expected.keys()
+        for k in expected:
+            assert actual[k] == pytest.approx(expected[k])
+    else:
+        assert actual == expected
 
 
 def test_supported_and_unsupported_blocks_of_one_column():

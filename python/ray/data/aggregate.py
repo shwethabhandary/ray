@@ -1,5 +1,6 @@
 import abc
 import collections
+import decimal
 import enum
 import math
 import pickle
@@ -999,8 +1000,50 @@ class Std(AggregateFnV2[List[Union[int, float]], float]):
         # See: https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Parallel_algorithm
         M2_a, mean_a, count_a = current_accumulator
         M2_b, mean_b, count_b = new
-        delta = mean_b - mean_a
+        if count_a == 0:
+            return [M2_b, mean_b, count_b]
+        if count_b == 0:
+            return [M2_a, mean_a, count_a]
         count = count_a + count_b
+        if isinstance(mean_a, decimal.Decimal) or isinstance(mean_b, decimal.Decimal):
+            mean_a_d = (
+                mean_a
+                if isinstance(mean_a, decimal.Decimal)
+                else decimal.Decimal(str(mean_a))
+            )
+            mean_b_d = (
+                mean_b
+                if isinstance(mean_b, decimal.Decimal)
+                else decimal.Decimal(str(mean_b))
+            )
+            ca, cb = int(count_a), int(count_b)
+            c = ca + cb
+            int_digits = max(
+                1,
+                (mean_a_d.adjusted() + 1)
+                if mean_a_d.is_finite() and mean_a_d != 0
+                else 1,
+                (mean_b_d.adjusted() + 1)
+                if mean_b_d.is_finite() and mean_b_d != 0
+                else 1,
+            )
+            scale = min(
+                max(
+                    0,
+                    -mean_a_d.as_tuple().exponent if mean_a_d.is_finite() else 0,
+                    -mean_b_d.as_tuple().exponent if mean_b_d.is_finite() else 0,
+                ),
+                76,
+            )
+            with decimal.localcontext() as ctx:
+                ctx.prec = max(28, int_digits + scale + len(str(c)) + 4)
+                delta = float(mean_b_d - mean_a_d)
+                numerator = mean_a_d * ca + mean_b_d * cb
+                ctx.prec = max(28, int_digits + max(20, scale))
+                mean = numerator / decimal.Decimal(c)
+            M2 = float(M2_a) + float(M2_b) + (delta**2) * ca * cb / c
+            return [M2, mean, count]
+        delta = mean_b - mean_a
         # NOTE: We use this mean calculation since it's more numerically
         # stable than mean_a + delta * count_b / count, which actually
         # deviates from Pandas in the ~15th decimal place and causes our

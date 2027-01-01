@@ -1,4 +1,6 @@
+import decimal
 import logging
+import math
 import random
 from dataclasses import replace
 from typing import (
@@ -765,6 +767,144 @@ def _iter_rows_from_batch_with_tensors(
         yield {name: col[idx] for name, col in zip(batch.column_names, col_values)}
 
 
+# Return a plain decimal Array/ChunkedArray if ``column`` is decimal (or
+# dictionary-encoded decimal), else ``None``.
+def _decode_decimal_column(column: "Union[pyarrow.Array, pyarrow.ChunkedArray]"):
+    import pyarrow.compute as pac
+
+    dtype = column.type
+    if pyarrow.types.is_decimal(dtype):
+        return column
+    if pyarrow.types.is_dictionary(dtype) and pyarrow.types.is_decimal(
+        dtype.value_type
+    ):
+        return pac.cast(column, dtype.value_type)
+    return None
+
+
+# Compute a high-precision Decimal mean for an Arrow decimal column.
+# PyArrow's ``pc.mean`` rounds decimal means to the input column's fixed scale
+# and lacks a kernel for ``decimal32``/``decimal64``.
+def _decimal_mean(
+    column: "Union[pyarrow.Array, pyarrow.ChunkedArray]",
+    *,
+    ignore_nulls: bool,
+    as_py: bool,
+) -> Optional[Any]:
+    import pyarrow.compute as pac
+
+    dtype = column.type
+    if not ignore_nulls and column.null_count > 0:
+        return None if as_py else pyarrow.scalar(None, type=dtype)
+
+    n = len(column) - column.null_count
+    if n == 0:
+        return None if as_py else pyarrow.scalar(None, type=dtype)
+
+    # Use vectorized Arrow sum in decimal256 whenever guaranteed not to wrap
+    # around signed 256-bit range (|sum| < 10**(precision + len(str(n))) <= 10**75 < 2**255).
+    total: Optional[decimal.Decimal] = None
+    if dtype.precision + len(str(n)) <= 75:
+        try:
+            wide = (
+                column
+                if pyarrow.types.is_decimal256(dtype) and dtype.precision == 76
+                else pac.cast(column, pyarrow.decimal256(76, dtype.scale))
+            )
+            total = pac.sum(wide, skip_nulls=True).as_py()
+        except (pyarrow.ArrowInvalid, pyarrow.ArrowNotImplementedError):
+            total = None
+
+    if total is None:
+        # Fallback for decimal256 sums that could overflow signed 256-bit int
+        # or unsupported Arrow decimal casts.
+        sum_prec = max(28, dtype.precision + len(str(n)) + 4)
+        with decimal.localcontext() as ctx:
+            ctx.prec = sum_prec
+            total = sum(
+                (v for v in column.to_pylist() if v is not None), decimal.Decimal(0)
+            )
+
+    # Keep at least 20 fractional digits beyond the column's scale (and >= 28
+    # significant digits) so downstream centering retains full float64 accuracy.
+    mean_sig = (
+        (total.adjusted() - len(str(n)) + 2) + dtype.scale + 20 if total != 0 else 28
+    )
+    with decimal.localcontext() as ctx:
+        ctx.prec = max(28, mean_sig)
+        result = total / decimal.Decimal(n)
+
+    if as_py:
+        return result
+    try:
+        return pyarrow.scalar(result)
+    except pyarrow.ArrowInvalid:
+        return pyarrow.scalar(float(result), type=pyarrow.float64())
+
+
+# Compute sum((x - mean)**2) as float64 for an Arrow decimal column without
+# decimal precision overflow or float64 catastrophic cancellation.
+def _decimal_sum_of_squared_diffs_from_mean(
+    column: "Union[pyarrow.Array, pyarrow.ChunkedArray]",
+    *,
+    ignore_nulls: bool,
+    mean: Any,
+    as_py: bool,
+) -> Optional[Any]:
+    import pyarrow.compute as pac
+
+    if not ignore_nulls and column.null_count > 0:
+        return None if as_py else pyarrow.scalar(None, type=pyarrow.float64())
+
+    if len(column) - column.null_count == 0:
+        return None if as_py else pyarrow.scalar(None, type=pyarrow.float64())
+
+    dtype = column.type
+    mean_d = mean if isinstance(mean, decimal.Decimal) else decimal.Decimal(str(mean))
+
+    if dtype.scale >= 0 and mean_d.is_finite():
+        mean_scale = max(0, -mean_d.as_tuple().exponent)
+        mean_int_digits = max(1, mean_d.adjusted() + 1) if mean_d != 0 else 1
+        col_int_digits = max(1, dtype.precision - dtype.scale)
+        target_scale = max(dtype.scale, mean_scale)
+        max_int_digits = max(col_int_digits, mean_int_digits)
+        # Arrow's decimal subtract widens output precision by +1 (max 76 for
+        # decimal256), so both inputs must fit in precision <= 75.
+        if max_int_digits + target_scale <= 75:
+            wide_type = pyarrow.decimal256(75, target_scale)
+            try:
+                wide_col = pac.cast(column, wide_type)
+                mean_scalar = pyarrow.scalar(mean_d, type=wide_type)
+                diffs = pac.cast(
+                    pac.subtract(wide_col, mean_scalar), pyarrow.float64(), safe=False
+                )
+                res = pac.sum(pac.power(diffs, 2), skip_nulls=ignore_nulls)
+                return res.as_py() if as_py else res
+            except (
+                pyarrow.ArrowInvalid,
+                pyarrow.ArrowNotImplementedError,
+                ValueError,
+            ):
+                pass
+
+    # Fallback for decimal256 near max precision, negative scales, or non-finite means.
+    col_int_digits = max(1, dtype.precision - dtype.scale)
+    mean_int_digits = (
+        max(1, mean_d.adjusted() + 1) if mean_d.is_finite() and mean_d != 0 else 1
+    )
+    mean_scale = max(0, -mean_d.as_tuple().exponent) if mean_d.is_finite() else 0
+    sub_prec = max(
+        28,
+        max(col_int_digits, mean_int_digits) + max(0, dtype.scale, mean_scale) + 20,
+    )
+    with decimal.localcontext() as ctx:
+        ctx.prec = sub_prec
+        total = math.fsum(
+            float(v - mean_d) ** 2 for v in column.to_pylist() if v is not None
+        )
+    return total if as_py else pyarrow.scalar(total, type=pyarrow.float64())
+
+
 class ArrowBlockColumnAccessor(BlockColumnAccessor):
     def __init__(self, col: Union["pyarrow.Array", "pyarrow.ChunkedArray"]):
         super().__init__(col)
@@ -796,6 +936,10 @@ class ArrowBlockColumnAccessor(BlockColumnAccessor):
     def mean(self, *, ignore_nulls: bool, as_py: bool = True) -> Optional[U]:
         import pyarrow.compute as pac
 
+        decimal_col = _decode_decimal_column(self._column)
+        if decimal_col is not None:
+            return _decimal_mean(decimal_col, ignore_nulls=ignore_nulls, as_py=as_py)
+
         res = pac.mean(self._column, skip_nulls=ignore_nulls)
         return res.as_py() if as_py else res
 
@@ -810,6 +954,12 @@ class ArrowBlockColumnAccessor(BlockColumnAccessor):
 
         if mean is None:
             return None
+
+        decimal_col = _decode_decimal_column(self._column)
+        if decimal_col is not None:
+            return _decimal_sum_of_squared_diffs_from_mean(
+                decimal_col, ignore_nulls=ignore_nulls, mean=mean, as_py=as_py
+            )
 
         column = self._column
         if is_boolean_arrow_type(column.type):

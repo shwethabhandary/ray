@@ -295,7 +295,9 @@ class TableBlockAccessor(BlockAccessor):
         self._validate_column(on)
 
         accessor = BlockColumnAccessor.for_column(self._table[on])
-        return accessor.sum_of_squared_diffs_from_mean(ignore_nulls=ignore_nulls)
+        return accessor.sum_of_squared_diffs_from_mean(
+            ignore_nulls=ignore_nulls, mean=mean
+        )
 
     def _validate_column(self, col: str):
         if col is None:

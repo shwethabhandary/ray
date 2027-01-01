@@ -264,6 +264,84 @@ def test_std_integer_sum_overflow(
     ]
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pa.decimal128(10, 0),
+        pa.decimal128(10, 2),
+        pa.decimal128(38, 0),
+        pa.decimal256(76, 0),
+    ],
+)
+def test_std_decimal(ray_start_regular_shared_2_cpus, configure_shuffle_method, dtype):
+    import decimal
+
+    t1 = pa.table(
+        {
+            "k": [0, 0],
+            "price": pa.array([decimal.Decimal("1"), decimal.Decimal("2")], type=dtype),
+        }
+    )
+    t2 = pa.table(
+        {
+            "k": [0, 0],
+            "price": pa.array([decimal.Decimal("3"), decimal.Decimal("4")], type=dtype),
+        }
+    )
+
+    # Single block: exact mean 1.5 (not rounded to 2 by pc.mean).
+    single_expected = math.sqrt(0.5)
+    ds_single = ray.data.from_arrow(t1)
+    assert ds_single.std("price") == pytest.approx(single_expected)
+    assert ds_single.groupby("k").std("price").take_all() == [
+        {"k": 0, "std(price)": pytest.approx(single_expected)}
+    ]
+
+    # Multiple blocks: combines float M2 and Decimal means without TypeError.
+    multi_expected = math.sqrt(5.0 / 3.0)
+    ds_multi = ray.data.from_arrow([t1, t2])
+    assert ds_multi.std("price") == pytest.approx(multi_expected)
+    assert ds_multi.groupby("k").std("price").take_all() == [
+        {"k": 0, "std(price)": pytest.approx(multi_expected)}
+    ]
+
+    # Null handling across multiple blocks.
+    t_null = pa.table(
+        {
+            "k": [0, 0],
+            "price": pa.array([None, decimal.Decimal("3")], type=dtype),
+        }
+    )
+    ds_nulls = ray.data.from_arrow([t1, t_null])
+    assert ds_nulls.std("price", ignore_nulls=True) == pytest.approx(1.0)
+    assert pd.isnull(ds_nulls.std("price", ignore_nulls=False))
+
+
+@pytest.mark.parametrize(
+    "dtype,offset",
+    [
+        (pa.decimal128(20, 0), 10**16),
+        (pa.decimal128(38, 0), 10**37),
+    ],
+)
+def test_std_decimal_large_offset(ray_start_regular_shared_2_cpus, dtype, offset):
+    import decimal
+
+    t1 = pa.table({"k": [0], "price": pa.array([decimal.Decimal(offset)], type=dtype)})
+    t2 = pa.table(
+        {"k": [0], "price": pa.array([decimal.Decimal(offset + 2)], type=dtype)}
+    )
+    for ds in [
+        ray.data.from_arrow(pa.concat_tables([t1, t2])),
+        ray.data.from_arrow([t1, t2]),
+    ]:
+        assert ds.std("price", ddof=0) == pytest.approx(1.0)
+        assert ds.std("price", ddof=1) == pytest.approx(math.sqrt(2.0))
+        assert ds.groupby("k").std("price", ddof=0).take_all() == [
+            {"k": 0, "std(price)": pytest.approx(1.0)}
+        ]
+
+
 def test_global_aggregation_over_empty_dataset(ray_start_regular_shared_2_cpus):
     """A global aggregation over zero rows still has exactly one group.
 

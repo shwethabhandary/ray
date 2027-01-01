@@ -1,3 +1,5 @@
+import decimal
+import math
 import pickle
 import sys
 from typing import Union
@@ -145,6 +147,132 @@ def test_sum_of_squared_diffs_from_mean_large_integers(dtype):
     result = accessor.sum_of_squared_diffs_from_mean(ignore_nulls=True)
 
     assert result == 8.0
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pa.decimal32(5, 0),
+        pa.decimal64(10, 0),
+        pa.decimal128(10, 0),
+        pa.decimal128(10, 2),
+        pa.decimal128(38, 0),
+        pa.decimal256(76, 0),
+    ],
+)
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("as_py", [True, False])
+def test_decimal_mean_and_sum_of_squared_diffs(dtype, chunked, as_py):
+    raw = [decimal.Decimal("1"), decimal.Decimal("2"), None]
+    arr = (
+        pa.chunked_array([pa.array(raw[:2], type=dtype), pa.array(raw[2:], type=dtype)])
+        if chunked
+        else pa.array(raw, type=dtype)
+    )
+    accessor = ArrowBlockColumnAccessor(arr)
+
+    mean_res = accessor.mean(ignore_nulls=True, as_py=as_py)
+    if as_py:
+        assert mean_res == decimal.Decimal("1.5")
+    else:
+        assert mean_res.as_py() == decimal.Decimal("1.5")
+
+    m2_res = accessor.sum_of_squared_diffs_from_mean(ignore_nulls=True, as_py=as_py)
+    if as_py:
+        assert m2_res == pytest.approx(0.5)
+    else:
+        assert m2_res.as_py() == pytest.approx(0.5)
+
+    # ignore_nulls=False with a null present yields None / null scalar.
+    mean_null = accessor.mean(ignore_nulls=False, as_py=as_py)
+    assert (mean_null is None) if as_py else (mean_null.as_py() is None)
+    m2_null = accessor.sum_of_squared_diffs_from_mean(
+        ignore_nulls=False, mean=decimal.Decimal("1.5"), as_py=as_py
+    )
+    assert (m2_null is None) if as_py else (m2_null.as_py() is None)
+
+
+def test_decimal_negative_scale_and_dictionary_encoded():
+    neg_scale = pa.array(
+        [decimal.Decimal("100"), decimal.Decimal("200")], type=pa.decimal128(10, -2)
+    )
+    acc = ArrowBlockColumnAccessor(neg_scale)
+    assert acc.mean(ignore_nulls=True) == decimal.Decimal("150")
+    assert acc.sum_of_squared_diffs_from_mean(ignore_nulls=True) == pytest.approx(
+        5000.0
+    )
+
+    dict_dec = pa.array(
+        [decimal.Decimal("1"), decimal.Decimal("2"), None], type=pa.decimal128(10, 0)
+    ).dictionary_encode()
+    for col in [dict_dec, pa.chunked_array([dict_dec])]:
+        acc_dict = ArrowBlockColumnAccessor(col)
+        assert acc_dict.mean(ignore_nulls=True) == decimal.Decimal("1.5")
+        assert acc_dict.sum_of_squared_diffs_from_mean(
+            ignore_nulls=True
+        ) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    "dtype,offset",
+    [
+        (pa.decimal128(20, 0), 10**16),
+        (pa.decimal128(38, 0), 10**37),
+        (pa.decimal256(76, 0), 10**70),
+    ],
+)
+def test_decimal_sum_of_squared_diffs_large_offset(dtype, offset):
+    values = [decimal.Decimal(offset), decimal.Decimal(offset + 2)]
+    accessor = ArrowBlockColumnAccessor(pa.array(values, type=dtype))
+    assert accessor.mean(ignore_nulls=True) == decimal.Decimal(offset + 1)
+    assert accessor.sum_of_squared_diffs_from_mean(ignore_nulls=True) == pytest.approx(
+        2.0
+    )
+
+
+def test_table_block_sum_of_squared_diffs_forwards_mean():
+    table = pa.table(
+        {
+            "price": pa.array(
+                [decimal.Decimal("1"), decimal.Decimal("2")], pa.decimal128(10, 0)
+            )
+        }
+    )
+    accessor = ArrowBlockAccessor(table)
+    # Explicit mean=0 must be forwarded (1^2 + 2^2 = 5.0), not ignored (0.5).
+    assert accessor.sum_of_squared_diffs_from_mean(
+        "price", ignore_nulls=True, mean=decimal.Decimal("0")
+    ) == pytest.approx(5.0)
+    assert accessor.sum_of_squared_diffs_from_mean(
+        "price", ignore_nulls=True
+    ) == pytest.approx(0.5)
+
+
+def test_std_combine_decimal_zero_factory_and_bounded_precision():
+    from ray.data.aggregate import Std
+
+    op = Std(on="price", ddof=1)
+    zero = Std(on="price", ddof=1, ignore_nulls=False).init(None)
+    assert zero == [0, 0, 0]
+    acc1 = [0.5, decimal.Decimal("1.5"), 2]
+    assert op.combine(zero, acc1) == acc1
+    assert op.combine(acc1, zero) == acc1
+
+    # Repeatedly combining repeating-decimal means must keep precision bounded
+    # and match exact variance.
+    merged = [0, 0, 0]
+    all_vals = []
+    for i in range(50):
+        vals = [decimal.Decimal(10**37 + 3 * i + j) for j in range(3)]
+        all_vals.extend(vals)
+        tbl = pa.table({"price": pa.array(vals, type=pa.decimal128(38, 0))})
+        merged = op.combine(merged, op.aggregate_block(tbl))
+    assert len(merged[1].as_tuple().digits) <= 80
+    expected = math.sqrt(
+        sum((float(v - decimal.Decimal(10**37)) - 74.5) ** 2 for v in all_vals)
+        / (len(all_vals) - 1)
+    )
+    assert op.finalize(merged) == pytest.approx(expected)
 
 
 @pytest.mark.parametrize(
